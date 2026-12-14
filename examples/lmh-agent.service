@@ -1,0 +1,28 @@
+# Puts the LMH on MQTT (lmh/<cpu_id>/status, last will "offline") and runs the
+# devices the backend sends on lmh/<cpu_id>/config. Installed by install-agent.sh.
+# Settings: /etc/lmh-can/agent.env (LMH_MQTT_HOST, LMH_MQTT_PORT, LMH_MQTT_USER,
+# LMH_MQTT_PASS, LMH_PORTS, optional LMH_TOPIC_PREFIX, LMH_HEARTBEAT_S).
+[Unit]
+Description=LMH MQTT agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lmh-can
+# On-board serial ports are group dialout; USB adapters can be plugdev (udev rule).
+SupplementaryGroups=dialout plugdev
+# Lets the agent set a CAN interface's bit rate and bring it up (ip link set canX ...)
+# for the CAN devices the backend configures. Nothing else is granted.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+EnvironmentFile=/etc/lmh-can/agent.env
+ExecStart=/usr/local/bin/lmh-can agent
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
+	"strings"
 )
 
 // IfInfo describes the kernel-side configuration of a CAN interface.
@@ -56,4 +58,33 @@ func CheckInterface(name string) (IfInfo, error) {
 		}
 	}
 	return info, nil
+}
+
+// SetupInterface configures a CAN interface for reading: bit rate, listen-only
+// mode and automatic restart after bus-off, then brings it up. It needs
+// CAP_NET_ADMIN (the agent's systemd unit grants it). Nothing is changed when
+// the interface is already up with these settings.
+func SetupInterface(name string, bitrate int, listenOnly bool) error {
+	if info, err := CheckInterface(name); err == nil && info.Up && info.Bitrate == bitrate && info.ListenOnly == listenOnly {
+		return nil
+	}
+	lo := "off"
+	if listenOnly {
+		lo = "on"
+	}
+	steps := [][]string{
+		{"link", "set", name, "down"},
+		{"link", "set", name, "type", "can", "bitrate", strconv.Itoa(bitrate), "listen-only", lo, "restart-ms", "100"},
+		{"link", "set", name, "up"},
+	}
+	for _, args := range steps {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			return fmt.Errorf("ip %s: %s", strings.Join(args, " "), msg)
+		}
+	}
+	return nil
 }

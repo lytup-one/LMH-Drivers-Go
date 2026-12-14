@@ -23,6 +23,7 @@ import (
 //	lmh-can probe /dev/ttyUSB4 -device battery -style pylon [-adr 2,1] [-ver 20] [-baud 9600] [-out pylon_probe.txt]
 //	lmh-can probe /dev/ttyUSB4 -device battery -style voltronic       Voltronic read requests
 //	lmh-can probe /dev/ttyUSB4 -device inverter -style srne           SRNE inverter read requests
+//	lmh-can probe /dev/ttyACM1 -device inverter -style solis          Solis inverter read requests (function 4)
 //	lmh-can probe /dev/ttyUSB4 -ascii '~20024642E00202FD33\r'      one raw request
 //	lmh-can probe /dev/ttyUSB4 -hex '01 03 00 00 00 0a c5 cd'       one raw request
 //	lmh-can probe /dev/ttyUSB4 -modbus -slave 1 -start 0 -count 110 dump Modbus holding registers (function 3)
@@ -30,7 +31,7 @@ func cmdProbe(args []string) int {
 	port, args := splitPort(args, "/dev/ttyACM1")
 	fs := flag.NewFlagSet("probe", flag.ExitOnError)
 	device := fs.String("device", "", "what is connected: battery or inverter (required with -style)")
-	style := fs.String("style", "", "request set to send. battery: pylon, voltronic, luxpower; inverter: srne")
+	style := fs.String("style", "", "request set to send. battery: pylon, voltronic, luxpower; inverter: srne, solis")
 	adrs := fs.String("adr", "2,1", "device addresses to try, comma separated (decimal)")
 	ver := fs.String("ver", "20", "Pylon VER byte, hex")
 	baud := fs.Int("baud", 9600, "baud rate")
@@ -49,11 +50,11 @@ func cmdProbe(args []string) int {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	if *style != "" {
-		styles := map[string]string{"pylon": "battery", "voltronic": "battery", "luxpower": "battery", "srne": "inverter"}
+		styles := map[string]string{"pylon": "battery", "voltronic": "battery", "luxpower": "battery", "srne": "inverter", "solis": "inverter"}
 		want, known := styles[*style]
 		switch {
 		case !known:
-			fmt.Fprintf(os.Stderr, "error: unknown -style %q (battery: pylon, voltronic, luxpower; inverter: srne)\n", *style)
+			fmt.Fprintf(os.Stderr, "error: unknown -style %q (battery: pylon, voltronic, luxpower; inverter: srne, solis)\n", *style)
 			return 1
 		case *device == "":
 			fmt.Fprintf(os.Stderr, "error: -device is required with -style: %s is a %s style: add -device %s\n", *style, want, want)
@@ -132,8 +133,25 @@ func cmdProbe(args []string) int {
 			requests = append(requests, probeReq{fmt.Sprintf("%s (0x%04X, %d registers)", r.name, r.start, r.count),
 				modbusRead(byte(*slave), r.start, r.count), rs485.ModbusComplete})
 		}
+	case *style == "solis":
+		if *slave < 1 || *slave > 247 {
+			fmt.Fprintln(os.Stderr, "error: need -slave 1..247 (the inverter's Modbus address; default 1)")
+			return 1
+		}
+		for _, r := range []struct {
+			name         string
+			start, count uint16
+		}{{"PV strings and DC power", 33049, 10}, {"grid port, temperature, frequency, state", 33071, 26},
+			{"fault words and working status", 33116, 6}, {"battery, backup, BMS limits, load, grid power", 33132, 25},
+			{"PV energy", 33029, 8}, {"battery / grid / load energy counters", 33161, 20},
+			{"model number and versions", 33000, 4}, {"serial number", 33004, 16}} {
+			requests = append(requests, probeReq{fmt.Sprintf("%s (input registers %d, %d registers)", r.name, r.start, r.count),
+				modbusReadFn(0x04, byte(*slave), r.start, r.count), rs485.ModbusComplete})
+		}
+		requests = append(requests, probeReq{"for comparison: the same PV block as holding registers (function 3)",
+			modbusReadFn(0x03, byte(*slave), 33049, 10), rs485.ModbusComplete})
 	default:
-		fmt.Fprintln(os.Stderr, "error: give -style pylon, -style voltronic, -style luxpower, -style srne, or one of -ascii / -hex")
+		fmt.Fprintln(os.Stderr, "error: give -style pylon, -style voltronic, -style luxpower, -style srne, -style solis, or one of -ascii / -hex")
 		return 1
 	}
 
@@ -264,7 +282,11 @@ func probeModbus(w io.Writer, p serialport.Port, slave byte, start, count, chunk
 
 // modbusRead builds a standard function-3 request.
 func modbusRead(slave byte, start, count uint16) []byte {
-	req := []byte{slave, 0x03, byte(start >> 8), byte(start), byte(count >> 8), byte(count)}
+	return modbusReadFn(0x03, slave, start, count)
+}
+
+func modbusReadFn(fn, slave byte, start, count uint16) []byte {
+	req := []byte{slave, fn, byte(start >> 8), byte(start), byte(count >> 8), byte(count)}
 	crc := modbus.CRC16(req)
 	return append(req, byte(crc), byte(crc>>8))
 }

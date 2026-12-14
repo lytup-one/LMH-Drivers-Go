@@ -63,7 +63,7 @@ func (s Serial) Line() serialport.Config {
 
 type Device struct {
 	Name        string  `json:"name"`
-	Class       string  `json:"class"` // "battery" (CAN or RS485) or "inverter" (RS485 only)
+	Class       string  `json:"class"` // "battery" (CAN or RS485), "inverter" or "generator" (RS485 only)
 	Protocol    string  `json:"protocol"`
 	Topic       string  `json:"topic"`         // optional override of <prefix>/<name>
 	IntervalS   float64 `json:"interval_s"`    // default 1
@@ -156,8 +156,14 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("%s: %w", where, err)
 			}
 			defBaud, defSlave = info.DefaultBaud, info.DefaultSlave
+		case "generator":
+			info, err := rs485.LookupGenerator(r.Device.Protocol)
+			if err != nil {
+				return fmt.Errorf("%s: %w", where, err)
+			}
+			defBaud, defSlave = info.DefaultBaud, info.DefaultSlave
 		default:
-			return fmt.Errorf("%s: device %q needs a class: \"battery\" or \"inverter\" (got %q)", where, r.Device.Name, r.Device.Class)
+			return fmt.Errorf("%s: device %q needs a class: \"battery\", \"inverter\" or \"generator\" (got %q)", where, r.Device.Name, r.Device.Class)
 		}
 		if r.Baud == 0 {
 			r.Baud = defBaud
@@ -195,13 +201,13 @@ func (c *Config) checkDevice(where string, d *Device, names map[string]bool, loo
 	}
 	names[d.Name] = true
 	if d.Class == "" {
-		return fmt.Errorf("%s: device %q needs a class: \"battery\" or \"inverter\"", where, d.Name)
+		return fmt.Errorf("%s: device %q needs a class: \"battery\", \"inverter\" or \"generator\"", where, d.Name)
 	}
-	if d.Class != "battery" && d.Class != "inverter" {
-		return fmt.Errorf("%s: device class %q is not implemented yet (battery and inverter only)", where, d.Class)
+	if d.Class != "battery" && d.Class != "inverter" && d.Class != "generator" {
+		return fmt.Errorf("%s: device class %q is not implemented yet (battery, inverter and generator only)", where, d.Class)
 	}
-	if d.Class == "inverter" && !strings.HasPrefix(where, "rs485") {
-		return fmt.Errorf("%s: inverters are only supported over RS485 so far", where)
+	if d.Class != "battery" && !strings.HasPrefix(where, "rs485") {
+		return fmt.Errorf("%s: %ss are only supported over RS485 so far", where, d.Class)
 	}
 	if err := lookup(d.Protocol); err != nil {
 		return fmt.Errorf("%s: %w", where, err)

@@ -127,3 +127,13 @@ func TestRS485Inverter(t *testing.T) {
 		}
 	}
 }
+
+func TestSolisExample(t *testing.T) {
+	c, err := Load("../../examples/config-solis.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := c.RS485[0].Device; d.Class != "inverter" || d.Protocol != "solis" {
+		t.Errorf("%+v", d)
+	}
+}

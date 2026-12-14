@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"bufio"
 	"io"
 	"log/slog"
 	"net"
@@ -102,6 +103,99 @@ func TestMQTTConnectAndPublish(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("publish not received")
+	}
+}
+
+// The client subscribes after CONNACK, calls OnConnect only after the SUBACK,
+// and hands incoming PUBLISH packets to OnMessage.
+func TestMQTTSubscribe(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	subs := make(chan []byte, 1)
+	suback := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		r := bufio.NewReader(c)
+		readPacket := func() (byte, []byte, error) {
+			h, err := r.ReadByte()
+			if err != nil {
+				return 0, nil, err
+			}
+			n, err := decodeLen(r)
+			if err != nil {
+				return 0, nil, err
+			}
+			body := make([]byte, n)
+			_, err = io.ReadFull(r, body)
+			return h, body, err
+		}
+		if h, _, err := readPacket(); err != nil || h != 0x10 {
+			return
+		}
+		c.Write([]byte{0x20, 0x02, 0x00, 0x00})
+		h, body, err := readPacket()
+		if err != nil || h != 0x82 {
+			return
+		}
+		subs <- body
+		<-suback
+		c.Write([]byte{0x90, 0x03, body[0], body[1], 0x00})
+		pub := appendString(nil, "lmh/abc/cmd")
+		pub = append(pub, "ping"...)
+		c.Write(append(append([]byte{0x30}, encodeLen(len(pub))...), pub...))
+		for {
+			if _, _, err := readPacket(); err != nil {
+				return
+			}
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	connected := make(chan struct{}, 1)
+	msgs := make(chan string, 1)
+	m := NewMQTT(MQTTConfig{
+		Host: "127.0.0.1", Port: addr.Port, ClientID: "sub-client",
+		Subscribe: []string{"lmh/abc/cmd"},
+		OnConnect: func(m *MQTT) { connected <- struct{}{} },
+		OnMessage: func(topic string, payload []byte) { msgs <- topic + " " + string(payload) },
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer m.Close()
+
+	select {
+	case body := <-subs:
+		want := append([]byte{0, 1}, appendString(nil, "lmh/abc/cmd")...)
+		want = append(want, 0)
+		if string(body) != string(want) {
+			t.Errorf("SUBSCRIBE body = % X, want % X", body, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no SUBSCRIBE")
+	}
+	select {
+	case <-connected:
+		t.Fatal("OnConnect ran before the SUBACK")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(suback)
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnConnect not called after SUBACK")
+	}
+	select {
+	case got := <-msgs:
+		if got != "lmh/abc/cmd ping" {
+			t.Errorf("message = %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("message not delivered")
 	}
 }
 

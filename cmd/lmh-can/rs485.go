@@ -50,7 +50,7 @@ func cmdPoll(args []string) int {
 	baud := fs.Int("baud", 0, "baud rate (default: the protocol's)")
 	parity := fs.String("parity", "N", "parity N, E or O")
 	stop := fs.Int("stop", 1, "stop bits 1 or 2")
-	device := fs.String("device", "", "what is connected: battery or inverter (required)")
+	device := fs.String("device", "", "what is connected: battery, inverter or generator (required)")
 	slave := fs.Int("slave", 0, "device address: Modbus slave id or Pylon ADR (default: the protocol's)")
 	once := fs.Bool("once", false, "read once, print indented JSON and exit")
 	interval := fs.Float64("interval", 1, "poll period, seconds")
@@ -64,6 +64,9 @@ func cmdPoll(args []string) int {
 	}
 	if strings.EqualFold(strings.TrimSpace(*device), "inverter") {
 		return pollInverter(port, *name, *baud, *parity, *stop, *slave, *once, *interval, *stale, log)
+	}
+	if strings.EqualFold(strings.TrimSpace(*device), "generator") {
+		return pollGenerator(port, *name, *baud, *parity, *stop, *slave, *once, *interval, *stale, log)
 	}
 	info, err := rs485.Lookup(*name)
 	if err != nil {
@@ -169,7 +172,7 @@ func pollInverter(port, name string, baud int, parity string, stopBits, slave in
 		}
 		if err != nil {
 			log.Error("no valid reply", "err", err,
-				"hint", "check A/B (swap them), GND, baud, slave address (inverter menu parameter 14); on SRNE HFP set RS485-2 to [32] SLA, not BMS; see README")
+				"hint", hintFor(info.Name))
 			return 1
 		}
 		st.TS = time.Now().Unix()
@@ -184,6 +187,67 @@ func pollInverter(port, name string, baud int, parity string, stopBits, slave in
 		Interval:   time.Duration(interval * float64(time.Second)),
 		StaleAfter: time.Duration(stale * float64(time.Second))}
 	src := &engine.InverterSource{PollFn: poller.Poll, State: model.Inverter{Device: port, Protocol: info.Name}}
+	log.Info("polling (Ctrl+C to stop)")
+	if err := engine.RunSource(ctx, src, dev, &publish.JSONLines{W: os.Stdout}, log); err != nil {
+		log.Error("stopped", "err", err)
+		return 1
+	}
+	return 0
+}
+
+// pollGenerator is cmdPoll for a generator-controller protocol.
+func pollGenerator(port, name string, baud int, parity string, stopBits, slave int, once bool, interval, stale float64, log *slog.Logger) int {
+	info, _ := rs485.LookupGenerator(name)
+	if baud == 0 {
+		baud = info.DefaultBaud
+	}
+	if slave == 0 {
+		slave = info.DefaultSlave
+	}
+	if slave < 1 || slave > 247 {
+		fmt.Fprintln(os.Stderr, "error: slave must be 1..247")
+		return 1
+	}
+	line := serialport.Config{Baud: baud, Parity: strings.ToUpper(parity + "N")[0], StopBits: stopBits}
+	if err := line.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	cl, closePort, err := openPort(port, line)
+	if err != nil {
+		log.Error("open port", "port", port, "err", err)
+		return 1
+	}
+	defer closePort()
+	poller := info.New(cl, byte(slave))
+	log.Info("polling generator", "port", port, "protocol", info.Name, "baud", baud, "format", fmt.Sprintf("8%c%d", line.Parity, line.StopBits), "slave", slave)
+	if info.Level < protocol.Captured {
+		log.Warn("protocol is not verified on real hardware", "protocol", info.Name, "level", info.Level.String())
+	}
+	if once {
+		st := model.Generator{Device: port, Protocol: info.Name}
+		var err error
+		for try := 0; try < 3; try++ {
+			if err = poller.Poll(&st); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			log.Error("no valid reply", "err", err, "hint", "check A/B (swap them), GND, baud, slave address set on the controller; see README")
+			return 1
+		}
+		st.TS = time.Now().Unix()
+		st.Finish()
+		js, _ := json.MarshalIndent(&st, "", "  ")
+		fmt.Println(string(js))
+		return 0
+	}
+	ctx, stop2 := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop2()
+	dev := engine.Device{Name: port, Protocol: info.Name, Topic: "poll",
+		Interval:   time.Duration(interval * float64(time.Second)),
+		StaleAfter: time.Duration(stale * float64(time.Second))}
+	src := &engine.GeneratorSource{PollFn: poller.Poll, State: model.Generator{Device: port, Protocol: info.Name}}
 	log.Info("polling (Ctrl+C to stop)")
 	if err := engine.RunSource(ctx, src, dev, &publish.JSONLines{W: os.Stdout}, log); err != nil {
 		log.Error("stopped", "err", err)
@@ -280,12 +344,18 @@ func startSerial(ctx context.Context, stop context.CancelFunc, wg *sync.WaitGrou
 		log.Error("open port", "port", s.Port, "err", err)
 		return false
 	}
-	if s.Device.Class == "inverter" {
+	switch s.Device.Class {
+	case "inverter":
 		info, _ := rs485.LookupInverter(s.Device.Protocol)
 		level, name = info.Level, info.Name
 		poller := info.New(cl, byte(s.Slave))
 		src = &engine.InverterSource{PollFn: poller.Poll, State: model.Inverter{Device: dev.Name, Protocol: info.Name}}
-	} else {
+	case "generator":
+		info, _ := rs485.LookupGenerator(s.Device.Protocol)
+		level, name = info.Level, info.Name
+		poller := info.New(cl, byte(s.Slave))
+		src = &engine.GeneratorSource{PollFn: poller.Poll, State: model.Generator{Device: dev.Name, Protocol: info.Name}}
+	default:
 		info, _ := rs485.Lookup(s.Device.Protocol)
 		level, name = info.Level, info.Name
 		poller := info.New(cl, byte(s.Slave))
@@ -308,4 +378,14 @@ func startSerial(ctx context.Context, stop context.CancelFunc, wg *sync.WaitGrou
 		}
 	}()
 	return true
+}
+
+// hintFor says what to check when an inverter does not answer.
+func hintFor(protocol string) string {
+	switch protocol {
+	case "solis":
+		return "check A/B (swap them), the RS485 RJ45 port (pin 5 = A, pin 4 = B, not the METER or BMS port), baud, slave address; see README"
+	default:
+		return "check A/B (swap them), GND, baud, slave address (inverter menu parameter 14); on SRNE HFP set RS485-2 to [32] SLA, not BMS; see README"
+	}
 }

@@ -145,6 +145,27 @@ func (s *InverterSource) Snapshot(now time.Time, stale bool, errs uint64) any {
 	return &out
 }
 
+// GeneratorSource polls a generator controller through Poll.
+type GeneratorSource struct {
+	PollFn func(g *model.Generator) error
+	State  model.Generator
+}
+
+func (s *GeneratorSource) Poll() error { return s.PollFn(&s.State) }
+
+// Snapshot finishes the state for publication, or returns nil until a poll has succeeded.
+func (s *GeneratorSource) Snapshot(now time.Time, stale bool, errs uint64) any {
+	s.State.BusErrors = errs
+	if !s.State.Ready() {
+		return nil
+	}
+	s.State.Stale = stale
+	s.State.TS = now.Unix()
+	out := s.State
+	out.Finish()
+	return &out
+}
+
 // RunSource is Run for request / response links (RS485): every Interval it
 // polls, then publishes exactly as Run does. A failed poll counts in
 // bus_errors; after StaleAfter without a good poll the device is stale.

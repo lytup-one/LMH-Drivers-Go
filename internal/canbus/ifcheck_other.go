@@ -14,3 +14,7 @@ type IfInfo struct {
 func CheckInterface(name string) (IfInfo, error) {
 	return IfInfo{}, errors.New("interface check is only available on Linux")
 }
+
+func SetupInterface(name string, bitrate int, listenOnly bool) error {
+	return errors.New("CAN interface setup is only available on Linux")
+}

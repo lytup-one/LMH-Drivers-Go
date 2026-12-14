@@ -1,5 +1,5 @@
-// Package modbus is a minimal Modbus RTU master: read holding registers
-// (function 0x03). It is the transport for RS485 devices that speak Modbus
+// Package modbus is a minimal Modbus RTU master: read holding and input registers
+// (functions 0x03 and 0x04). It is the transport for RS485 devices that speak Modbus
 // (the PACE BMS today, inverters and generators later).
 package modbus
 
@@ -49,9 +49,18 @@ func CRC16(b []byte) uint16 {
 	return c
 }
 
-// ReadHolding reads count holding registers (1..125) starting at start from
-// the device with address slave.
+// ReadHolding reads count holding registers (function 0x03, 1..125) starting
+// at start from the device with address slave.
 func (c *Client) ReadHolding(slave byte, start, count uint16) ([]uint16, error) {
+	return c.read(0x03, slave, start, count)
+}
+
+// ReadInput reads count input registers (function 0x04, 1..125).
+func (c *Client) ReadInput(slave byte, start, count uint16) ([]uint16, error) {
+	return c.read(0x04, slave, start, count)
+}
+
+func (c *Client) read(fn, slave byte, start, count uint16) ([]uint16, error) {
 	if count < 1 || count > 125 {
 		return nil, fmt.Errorf("register count %d out of range 1..125", count)
 	}
@@ -66,7 +75,7 @@ func (c *Client) ReadHolding(slave byte, start, count uint16) ([]uint16, error) 
 		time.Sleep(wait)
 	}
 
-	req := []byte{slave, 0x03, byte(start >> 8), byte(start), byte(count >> 8), byte(count)}
+	req := []byte{slave, fn, byte(start >> 8), byte(start), byte(count >> 8), byte(count)}
 	crc := CRC16(req)
 	req = append(req, byte(crc), byte(crc>>8))
 	if err := c.P.ResetInput(); err != nil {
@@ -108,7 +117,7 @@ func (c *Client) ReadHolding(slave byte, start, count uint16) ([]uint16, error) 
 	if len(rsp) == 5 && rsp[1]&0x80 != 0 && CRC16(rsp) == 0 && rsp[0] == slave {
 		return nil, &Exception{Code: rsp[2]}
 	}
-	if len(rsp) != want || CRC16(rsp) != 0 || rsp[0] != slave || rsp[1] != 0x03 || int(rsp[2]) != 2*int(count) {
+	if len(rsp) != want || CRC16(rsp) != 0 || rsp[0] != slave || rsp[1] != fn || int(rsp[2]) != 2*int(count) {
 		head := rsp
 		if len(head) > 16 {
 			head = head[:16]
@@ -123,8 +132,11 @@ func (c *Client) ReadHolding(slave byte, start, count uint16) ([]uint16, error) 
 }
 
 // BuildReply builds a valid function-3 reply (for tests and fake slaves).
-func BuildReply(slave byte, regs []uint16) []byte {
-	b := []byte{slave, 0x03, byte(2 * len(regs))}
+func BuildReply(slave byte, regs []uint16) []byte { return BuildReplyFn(0x03, slave, regs) }
+
+// BuildReplyFn builds a valid read reply for function fn (3 or 4).
+func BuildReplyFn(fn, slave byte, regs []uint16) []byte {
+	b := []byte{slave, fn, byte(2 * len(regs))}
 	for _, r := range regs {
 		b = append(b, byte(r>>8), byte(r))
 	}
@@ -133,8 +145,11 @@ func BuildReply(slave byte, regs []uint16) []byte {
 }
 
 // BuildException builds a valid exception reply.
-func BuildException(slave, code byte) []byte {
-	b := []byte{slave, 0x83, code}
+func BuildException(slave, code byte) []byte { return BuildExceptionFn(0x03, slave, code) }
+
+// BuildExceptionFn builds an exception reply for function fn.
+func BuildExceptionFn(fn, slave, code byte) []byte {
+	b := []byte{slave, fn | 0x80, code}
 	crc := CRC16(b)
 	return append(b, byte(crc), byte(crc>>8))
 }
@@ -145,4 +160,12 @@ func ParseRequest(req []byte) (slave byte, start, count uint16, ok bool) {
 		return 0, 0, 0, false
 	}
 	return req[0], uint16(req[2])<<8 | uint16(req[3]), uint16(req[4])<<8 | uint16(req[5]), true
+}
+
+// ParseRequestFn decodes a function-3 or function-4 read request (for fake slaves).
+func ParseRequestFn(req []byte) (fn, slave byte, start, count uint16, ok bool) {
+	if len(req) != 8 || CRC16(req) != 0 || (req[1] != 0x03 && req[1] != 0x04) {
+		return 0, 0, 0, 0, false
+	}
+	return req[1], req[0], uint16(req[2])<<8 | uint16(req[3]), uint16(req[4])<<8 | uint16(req[5]), true
 }

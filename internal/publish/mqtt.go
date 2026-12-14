@@ -20,14 +20,23 @@ type MQTTConfig struct {
 	// Last-will: published (retained) by the broker if this client vanishes.
 	WillTopic, WillPayload string
 	// OnConnect is called (from the connection goroutine) after every successful
-	// connect, e.g. to publish an "online" status over the last-will.
+	// connect, e.g. to publish an "online" status over the last-will. When
+	// Subscribe is set, it is called only once the broker has acknowledged the
+	// subscriptions.
 	OnConnect func(m *MQTT)
+	// Subscribe lists topic filters subscribed (QoS 0) on every connect.
+	// Incoming messages go to OnMessage, called from the reader goroutine.
+	Subscribe []string
+	OnMessage func(topic string, payload []byte)
 }
 
-// MQTT is a small publish-only MQTT 3.1.1 client (QoS 0) that reconnects by
-// itself. It is deliberately minimal so the daemon has no third-party
-// dependencies; publishing while disconnected returns an error and the
-// message is dropped (state is re-published every interval anyway).
+// maxPacket bounds an incoming packet; nothing the client subscribes to is larger.
+const maxPacket = 256 << 10
+
+// MQTT is a small MQTT 3.1.1 client (QoS 0 publish and subscribe) that
+// reconnects by itself. It is deliberately minimal so the daemon has no
+// third-party dependencies; publishing while disconnected returns an error and
+// the message is dropped (state is re-published every interval anyway).
 type MQTT struct {
 	cfg    MQTTConfig
 	log    *slog.Logger
@@ -79,10 +88,16 @@ func (m *MQTT) loop() {
 		m.conn = conn
 		m.mu.Unlock()
 		m.log.Info("mqtt connected", "broker", fmt.Sprintf("%s:%d", m.cfg.Host, m.cfg.Port))
-		if m.cfg.OnConnect != nil {
+		if len(m.cfg.Subscribe) > 0 {
+			// OnConnect runs when the SUBACK arrives (see serve).
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, err = conn.Write(subscribePacket(m.cfg.Subscribe))
+		} else if m.cfg.OnConnect != nil {
 			m.cfg.OnConnect(m)
 		}
-		err = m.serve(conn)
+		if err == nil {
+			err = m.serve(conn)
+		}
 		m.mu.Lock()
 		m.conn = nil
 		m.mu.Unlock()
@@ -144,25 +159,52 @@ func (m *MQTT) connectPacket() []byte {
 	return append(append([]byte{0x10}, encodeLen(len(body))...), body...)
 }
 
-// serve keeps the connection alive and drains incoming packets until it fails.
+func subscribePacket(filters []string) []byte {
+	body := []byte{0, 1} // packet id
+	for _, f := range filters {
+		body = append(appendString(body, f), 0) // requested QoS 0
+	}
+	return append(append([]byte{0x82}, encodeLen(len(body))...), body...)
+}
+
+// serve keeps the connection alive and reads incoming packets until it fails:
+// PUBLISH goes to OnMessage, SUBACK triggers OnConnect, the rest is dropped.
 func (m *MQTT) serve(conn net.Conn) error {
 	errc := make(chan error, 1)
 	go func() {
 		r := bufio.NewReader(conn)
 		for {
 			conn.SetReadDeadline(time.Now().Add(2 * m.cfg.KeepAlive))
-			if _, err := r.ReadByte(); err != nil {
-				errc <- err
-				return
-			}
-			n, err := decodeLen(r)
+			hdr, err := r.ReadByte()
 			if err != nil {
 				errc <- err
 				return
 			}
-			if _, err := r.Discard(n); err != nil {
+			n, err := decodeLen(r)
+			if err == nil && n > maxPacket {
+				err = fmt.Errorf("mqtt: incoming packet of %d bytes is too large", n)
+			}
+			if err != nil {
 				errc <- err
 				return
+			}
+			body := make([]byte, n)
+			if _, err := io.ReadFull(r, body); err != nil {
+				errc <- err
+				return
+			}
+			switch hdr >> 4 {
+			case 3: // PUBLISH
+				m.handlePublish(hdr, body)
+			case 9: // SUBACK
+				for _, rc := range body[min(2, len(body)):] {
+					if rc == 0x80 {
+						m.log.Warn("mqtt subscription refused by broker", "filters", m.cfg.Subscribe)
+					}
+				}
+				if m.cfg.OnConnect != nil {
+					m.cfg.OnConnect(m)
+				}
 			}
 		}
 	}()
@@ -183,6 +225,23 @@ func (m *MQTT) serve(conn net.Conn) error {
 				return err
 			}
 		}
+	}
+}
+
+func (m *MQTT) handlePublish(hdr byte, body []byte) {
+	if len(body) < 2 {
+		return
+	}
+	tl := int(body[0])<<8 | int(body[1])
+	p := 2 + tl
+	if hdr&0x06 != 0 { // QoS 1 / 2 carry a packet id; we subscribe at QoS 0, so not expected
+		p += 2
+	}
+	if p > len(body) {
+		return
+	}
+	if m.cfg.OnMessage != nil {
+		m.cfg.OnMessage(string(body[2:2+tl]), body[p:])
 	}
 }
 

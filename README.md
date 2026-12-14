@@ -23,8 +23,9 @@ BESS / inverter  ->  LMH (lmh-can)  ->  MQTT  ->  backend  ->  PostgreSQL  ->  E
 8. [First-time setup and running](#first-time-setup-and-running)
 9. [Config](#config)
 10. [MQTT](#mqtt)
-11. [Layout](#layout)
-12. [Limitations](#limitations)
+11. [LMH agent](#lmh-agent)
+12. [Layout](#layout)
+13. [Limitations](#limitations)
 
 ## Status
 
@@ -39,7 +40,7 @@ Every protocol carries one of four levels. `lmh-can protocols` prints them.
 
 **Tested:** `go vet` and `go test -race ./...` pass. The tests include the real captures (CAN frames of a LYTVOLT S15000 in every CAN mode it offers, and RS485 replies from the same BMS in the Pylon, WOW, Voltronic and Luxpower modes). The RS485 battery protocols were run on the real BMS through an FT232 USB-RS485 adapter on the LMH (`/dev/ttyUSB4`). The serial code and the `poll` / `run` paths are also exercised on a pseudo-terminal against fake devices.
 
-**Not tested on hardware yet:** the SocketCAN reader on the LMH, the CAN interface check (parses `ip -details -json`), the systemd units, the built-in MQTT client against a real broker, `run` with an `rs485` section, and the whole inverter class (SRNE is written from the vendor document and has only talked to a fake inverter). Run `lmh-can run -stdout` on the LMH first.
+**Not tested on hardware yet:** the SocketCAN reader on the LMH, the CAN interface check (parses `ip -details -json`), the systemd units, the built-in MQTT client against a real broker, `run` with an `rs485` section, and the whole inverter and generator classes (every inverter and generator-controller protocol is written from a vendor or third-party document and has only talked to a fake device). Run `lmh-can run -stdout` on the LMH first.
 
 ## Protocols
 
@@ -82,7 +83,15 @@ Notes from the captures: the old tool's Studer frames (0xB0/0xC0/0xC1) do not ap
 
 | Level | Protocols |
 |---|---|
-| unverified | srne |
+| unverified | srne, solis, deye, huawei, sofar, goodwe, goodwe_mt, solax, must, growatt_sph, growatt_tlx |
+
+### RS485 generator controller
+
+| Level | Protocols |
+|---|---|
+| unverified | deepsea, datakom |
+
+Register maps received but not implemented (December 2026): Luxpower (the "Guidance to Lux MODBUS protocol" covers framing and wiring only, no register list), "SunSpec" (the map supplied is an NES SOZ-03 irradiance / weather sensor, not a SunSpec inverter), SmartGen HGM400 (register names without units or scaling), ComAp InteliLite (value addresses depend on each controller's configuration and must be exported from InteliConfig), Woodward GC3400XT (a group controller of several gensets; draft document, power scaling not defined).
 
 ## RS485: wiring and bench tools
 
@@ -96,7 +105,7 @@ On the LMH tested, **RS485-3 (A3 / B3 / GND3) is `/dev/ttyACM1`**; an FT232 USB 
 
 ### The `-device` flag
 
-Batteries and inverters are never mixed up and the kind is never guessed, neither from the device nor from the protocol name. On the command line it is the required **`-device battery|inverter`** flag of `poll` (and of `probe -style`); in the config it is the required `class` field. A protocol is looked up only in that device's list, so the same name could exist in both lists without clashing. A wrong pairing is refused with a hint:
+Batteries, inverters and generators are never mixed up and the kind is never guessed, neither from the device nor from the protocol name. On the command line it is the required **`-device battery|inverter|generator`** flag of `poll` (`battery|inverter` for `probe -style`); in the config it is the required `class` field. A protocol is looked up only in that device's list, so the same name could exist in several lists without clashing. A wrong pairing is refused with a hint:
 
 ```
 $ lmh-can poll /dev/ttyUSB4 -device battery -protocol srne
@@ -107,9 +116,10 @@ error: "srne" is an inverter protocol, not a battery one: use -device inverter
 
 ```
 lmh-can poll  PORT -device battery  -protocol pacemodbus [-baud 9600] [-parity N] [-stop 1] [-slave 1] [-once] [-interval 1] [-stale 10]
-lmh-can poll  PORT -device inverter -protocol srne       [same flags]
+lmh-can poll  PORT -device inverter -protocol srne|solis|deye|huawei|sofar|goodwe|goodwe_mt|solax|must|growatt_sph|growatt_tlx [same flags]
+lmh-can poll  PORT -device generator -protocol deepsea|datakom [same flags]
 lmh-can probe PORT -device battery  -style pylon|voltronic|luxpower [-slave N] [-adr 2,1] [-out file]
-lmh-can probe PORT -device inverter -style srne                     [-slave N] [-out file]
+lmh-can probe PORT -device inverter -style srne|solis               [-slave N] [-out file]
 lmh-can probe PORT -ascii '~20024642E00202FD33\r'        one raw ASCII request
 lmh-can probe PORT -hex '01 03 00 00 00 0a c5 cd'        one raw request, hex
 lmh-can probe PORT -modbus -slave 1 -start 0 -count 110  dump Modbus holding registers (decimal, hex, signed)
@@ -210,6 +220,74 @@ lmh-can poll  /dev/ttyUSB4 -device inverter -protocol srne -once
 
 If nothing answers: swap A and B; try the address shown by parameter 14 (`-slave`); check the RS485-2 mode is SLA; check GND. Send the probe output if it still fails.
 
+### solis (unverified)
+
+For Solis hybrid inverters (tested against the map for the S6-EH3P5-18K02-NV-YD-L). Written from the supplied "Universal Energy Modbus Map" sheet and the S6-EH3P manual. Modbus RTU, **function 4 (input registers)**, 9600 8N1, slave 1, the documented 33xxx numbers used directly as wire addresses, 32-bit values **high word first**. **Not run on a real inverter yet.**
+
+The sheet has damaged rows (hex addresses that Excel turned into numbers), so each address used was checked against its neighbours; the rows that could not be confirmed are marked below.
+
+| Block | Content | When |
+|---|---|---|
+| `33049`-`33058` | PV strings 1-4 voltage / current, total DC power | every poll |
+| `33071`-`33096` | DC bus, grid-port phases A / B / C voltage and current, active power, inverter temperature, frequency, working state | every poll |
+| `33132`-`33156` | battery voltage / current / direction, SOC, SOH, BMS charge / discharge limits, house load, backup load, grid power, backup phases, battery fault words | every poll |
+| `33116`-`33121` | five fault words, working-status word | every poll, best effort |
+| `33029`-`33036` | PV energy total / today | best effort; a block the inverter rejects is not asked again |
+| `33161`-`33180` | battery charge / discharge, grid import / export, load energy (total / today) | best effort, same rule. **Not in the sheet** (its rows there are damaged); the layout is from memory of the Solis protocol, so treat as unconfirmed |
+| `33000`-`33003`, `33004`-`33019` | model number, versions, serial | once |
+
+- Battery current is positive while charging (direction register 33135: 0 = charge, 1 = discharge). `battery_power_w` is computed from voltage and current.
+- `grid_power_w` is positive while **exporting** (the sheet's note for 33151). `output_power_w` is the AC active power at the grid port, signed as the inverter reports it. Both signs are unconfirmed until read on the inverter.
+- The BMS limits are published only when at least one of them is non-zero (both zero means no BMS is talking to the inverter).
+- Working state 33095: 0 waiting, 1 open loop, 2 soft start, 3 generating; any other value is shown as "fault or protection (0x....)".
+- Fault names come from the sheet's list of fault entries, read as one bit per entry in order across the five words. That reading is an assumption until a fault is seen; unnamed bits appear as "fault word N bit M". `fault_bits_raw` has the raw words. The two battery fault words are shown raw (the sheet gives no bit names).
+- Backup voltage is 0.1 V in the protocol but listed as 0.01 V in the sheet; the driver takes whichever gives a mains-like number.
+- Strings 1 and 2 are always published; 3 and 4 appear after they have reported something.
+- Not decoded: settings and the storage-mode word (33132), the meter registers (33251 and up), history. The driver never writes.
+
+**Wiring and settings (S6-EH3P manual, 3.10):**
+- Use the **RS485** RJ45 port ("third-party external devices"), not METER or BMS: **pin 5 = A (blue/white), pin 4 = B (blue)**, EIA/TIA 568B. The manual shows no GND pin, so connect only A and B.
+- The manual lists **no setting** for this port: no baud, no address, no mode. Try the defaults first (9600 8N1, address 1). The manual does say third-party access uses the protocol document from Solis, which is what the sheet follows.
+- The USB COM port at the bottom is for Solis data loggers only. Do not plug anything else into it.
+
+**First test:**
+
+```
+lmh-can probe /dev/ttyACM1 -device inverter -style solis -out solis_probe.txt
+lmh-can poll  /dev/ttyACM1 -device inverter -protocol solis -once
+```
+
+The probe also sends the same PV block as function 3, for comparison. If nothing answers: swap A and B, check you are on the RS485 port, try `-slave 2..` and `-baud 19200`. Send the probe output if it still fails.
+
+### Inverters from register documents (unverified)
+
+All read-only, from the documents in `Modbus Register map/inverter`. None has run on a real inverter: check the first readings against the inverter's display and correct the decoder from real replies. Where a document does not state a sign or a unit, the driver's comment says what was assumed.
+
+| Protocol | Inverters | Registers | Notes |
+|---|---|---|---|
+| `deye` | Deye SUN-xK-SG04LP3 (three-phase LV hybrid) | fn 3, 0x01F4.., 0x0204..0x02A7 | From the Solarman / Home Assistant list. Deye's signs (battery + = discharging, grid + = buying) are turned to the model's. Grid currents and load currents are not in the list: only L1 voltage / inverter current are reported, no per-phase entries |
+| `huawei` | Huawei SUN2000 | fn 3, 32016.., 32064..32095, 32106..32117; optional 37100.. meter, 37758.. LUNA2000 | Blocks must not cross undefined addresses (Huawei refuses the whole request). Number of strings from 30071. No battery voltage / current in the map: battery by SOC and power |
+| `sofar` | Sofar storage, ME3000SP type | fn 3, 0x0200..0x0245 | Fault bits named from the document. Signs of battery and feed-in power and the battery temperature unit are taken from the register names |
+| `goodwe`, `goodwe_mt` | GoodWe grid-tie: 0x0200 map (DT / SDT…) and the MT series 0x0300 map | fn 3 | Factory address 247. No battery |
+| `solax` | Solax X1 / X3-Hybrid-G4 | fn 4, 0x0000..0x0027 (+ 0x0040.., 0x0088.., 0x00BA..), serial fn 3 | The document lists the X1 (single-phase) grid registers only |
+| `must` | Must PH1800 / PV1800 / PH3000 and rebrands | fn 3, 25201..25274 (+ PV charger 15201..) | No SOC register. The document names no function code or line settings |
+| `growatt_sph`, `growatt_tlx` | Growatt SPH (and MIX); MIN TL-X / TL-XH, MOD TL3-XH | fn 4, 0..124 + 1000..1124; 3000..3124 (+ battery 3125..) | Growatt Protocol II V1.39. The off-grid SPF series uses another protocol |
+
+### Generator controllers (unverified)
+
+From the documents in `Modbus Register map/generator`. The controller, not the engine brand, decides the protocol.
+
+| Protocol | Controllers | Registers | Notes |
+|---|---|---|---|
+| `deepsea` | DeepSea (DSE) GenComm | fn 3, 1024..1103 (+ alarms 2048..) | Engine, generator, mains. No state or run hours in the page supplied. Values outside the documented range are not reported (sensor missing / failed) |
+| `datakom` | Datakom D-500 / D-700 | fn 3, 10240..10341 (+ engine, alarms, status, counters) | Power read as kW x10 (unit not in the shortlist); power factor listed as x10, not reported outside -1..1 |
+
+Neither document gives the word order of 32-bit values: the drivers learn it from the first voltage read (a mains voltage in 0.1 V fits in 16 bits, so its high word is zero).
+
+```
+lmh-can poll /dev/ttyACM1 -device generator -protocol datakom -slave 1 -once
+```
+
 ## Capturing an unsupported protocol
 
 For a protocol with no document: set it on the BMS in PbmsTools, connect the LMH **in parallel** with the inverter on the RS485 lines (A to A, B to B, GND), keep the stub short, and record while the inverter is polling:
@@ -231,7 +309,7 @@ Without an inverter, `probe` can only ask questions the tool already knows how t
 
 ## CAN
 
-The daemon never changes interface settings. It checks that the interface is up and that the kernel bitrate matches the config, and refuses to start otherwise.
+`run` and `listen` never change interface settings: they check that the interface is up and that the kernel bitrate matches the config, and refuse to start otherwise. The agent in managed mode does set up the interfaces it is given (see [LMH agent](#lmh-agent)).
 
 ```
 sudo ip link set can1 down
@@ -347,7 +425,56 @@ Example with synthetic values (`class` is always `"inverter"`):
 
 - `battery_current_a` is positive while charging. `battery_power_w` and `pv_power_w` (sum of the inputs) are computed.
 - `today` and `totals` hold the energy counters the inverter keeps; only counters the inverter reported appear.
+- A protocol whose inverter reports a total PV power (Huawei, Sofar, Growatt) publishes that total as `pv_power_w` instead of the sum of the inputs.
 - `faults` are names for the codes the protocol documents; unknown codes appear as `fault <n>`.
+
+### Generator state
+
+Example with synthetic values (`class` is always `"generator"`):
+
+```json
+{"device":"gen1","class":"generator","protocol":"datakom","ts":1796000000,"stale":false,"bus_errors":0,
+ "state":"master genset on load","state_code":13,"mode":"auto",
+ "voltage_v":229.8,"frequency_hz":49.98,"current_a":150.4,"power_w":105400,"reactive_power_var":31200,
+ "apparent_power_va":110000,"power_factor":0.9,
+ "phases":[{"voltage_v":229.8,"current_a":150.4},{"voltage_v":230.1,"current_a":149},{"voltage_v":230,"current_a":151}],
+ "line_voltages_v":[398.2,398.5,398],
+ "mains_voltage_v":230.5,"mains_frequency_hz":50,"mains_power_w":0,
+ "engine_rpm":1502,"oil_pressure_kpa":420,"coolant_temp_c":81.5,"oil_temp_c":90.2,"fuel_level_pct":65.5,"battery_voltage_v":26.12,
+ "totals":{"energy_kwh":5432.1,"run_hours":1234.56,"starts":321},
+ "alarms_raw":"0004…","version":"hw 2, sw 58"}
+```
+
+- `voltage_v` and `current_a` are phase L1 (the only phase of a single-phase set); `phases` lists every phase in use. `power_w` is the total active power.
+- `totals` are the controller's counters; the backend derives "today" from them.
+- `alarms_raw` is the alarm words in hex; their bit / code meanings are not in the documents supplied.
+
+## LMH agent
+
+`lmh-can agent` puts the LMH itself on MQTT, identified by its CPU serial (`Serial` in `/proc/cpuinfo`; `-id` / `LMH_ID` overrides it, there is no other fallback):
+
+| Topic | Direction | Payload |
+|---|---|---|
+| `lmh/<cpu_id>/status` | up, retained | `{"v":1,"state":"online","id":...,"ts":...,"version":...,"hostname":...,"uptime_s":...}`, re-published every `LMH_HEARTBEAT_S` (30 s). Last will: `{"v":1,"state":"offline","id":...}` |
+| `lmh/<cpu_id>/cmd` | down (subscribed) | `ping`, or `{"cmd":"ping","request_id":"..."}` |
+| `lmh/<cpu_id>/cmd/resp` | up | `{"v":1,"cmd":"ping","ok":true,"request_id":...,"ts":...}`; unknown commands get `"ok":false` |
+| `lmh/<cpu_id>/config` | down (subscribed, retained) | the devices to run, from the backend: `{"v":1,"version":N,"devices":[{"id","type","name","link","protocol","port","baud","slave","parity","stop_bits"}]}` |
+| `lmh/<cpu_id>/config/ack` | up | `{"v":1,"version":N,"ok":true,"devices":[{"id","status":"started"\|"error","error"}]}` |
+| `lmh/<cpu_id>/dev/<id>/state` | up, not retained | each running device's state (the battery / inverter JSON below) |
+
+"online" is published only after the broker has acknowledged the subscriptions.
+
+**Managed mode** (`internal/managed`): every new config `version` makes the running drivers match the list. Removed or changed devices are stopped; new ones are started with the same drivers as `poll` / `run`, the battery, inverter or generator list chosen by the device's `type` (never inferred). `port` is a label mapped by `LMH_PORTS` (e.g. `RS485-3=/dev/ttyACM1`), a serial path used as is (`/dev/ttyUSB<n>`, `/dev/ttyACM<n>`, `/dev/serial/by-id/...`), or a CAN interface by name (`can0`, `can1`). For a CAN device the agent first sets the interface to the device's bit rate, listen-only per `LMH_CAN_LISTEN_ONLY` (default `on`), `restart-ms 100`, and brings it up (`ip link set …`; the unit grants only `CAP_NET_ADMIN` for this); nothing is changed when the interface already has those settings. Listen-only `on` never acknowledges frames, so a BMS alone on its bus with the LMH (no inverter) stays silent: set `LMH_CAN_LISTEN_ONLY=off` there. The CAN driver still never transmits. A device that cannot start is reported in the ack with the reason (no driver for that type, unknown protocol, port not set up, cannot open the port, CAN interface down or at another bit rate, port already used: one device per port for now). The same device list again with a version not newer (the retained config after a reconnect) is ignored; a different list is always applied, even with a lower version. Readings are published unretained, without the `status` topic. On a clean stop the agent publishes "offline" itself; on a crash or a lost link the broker publishes the last will.
+
+Settings come from flags or the environment: `LMH_MQTT_HOST`, `LMH_MQTT_PORT` (1883), `LMH_MQTT_USER`, `LMH_MQTT_PASS` (environment only), `LMH_TOPIC_PREFIX` (`lmh`), `LMH_HEARTBEAT_S` (30), `LMH_PORTS`, `LMH_CAN_LISTEN_ONLY` (`on`). No TLS yet. The service runs as user `lmh-can` with groups `dialout` and `plugdev` (on the test LMH the FTDI adapter is `root:plugdev`) and the capability `CAP_NET_ADMIN` (CAN interface setup only).
+
+Install as a service (`lmh-agent.service`, user `lmh-can`, settings in `/etc/lmh-can/agent.env`):
+
+```
+sudo LMH_MQTT_HOST=100.95.9.96 LMH_MQTT_USER=lmh LMH_MQTT_PASS=... examples/install-agent.sh
+```
+
+Run it again without `LMH_MQTT_HOST` to update the binary and keep the settings. Installed and run on the LMH (CM5, id `d9400cf23b58ae43`) against the local Mosquitto: online, ping, clean stop and kill -9 (last will) all seen by the backend. Managed mode (0.9.5, 0.9.6): the LYTUP S15000 BMS on the FTDI adapter (`/dev/ttyUSB4`, pacemodbus, slave 1) was connected from the backend's UI and its readings reached the dashboard. Only RS485-3 and CAN-1 are mapped so far; RS485-1 / RS485-2 need their `/dev/ttyACM*` confirmed.
 
 ## Layout
 
@@ -356,11 +483,13 @@ cmd/lmh-can           command line (setup, listen, poll, sniff, probe, run, repl
 internal/wizard       interactive setup (battery and inverter)
 internal/canbus       SocketCAN, fake bus, candump parser, interface check
 internal/serialport   termios serial port (stdlib), in-memory fake
-internal/modbus       Modbus RTU master (read holding registers)
-internal/rs485        RS485 protocol registries (batteries, inverters), pollers, Pylon ASCII framing,
-                      Voltronic and Luxpower clients, SRNE driver, sniffer, probe requests
+internal/modbus       Modbus RTU master (read holding and input registers)
+internal/rs485        RS485 protocol registries (batteries, inverters, generators), pollers, Pylon ASCII
+                      framing, Voltronic and Luxpower clients, inverter drivers (SRNE, Solis, Deye,
+                      Huawei, Sofar, GoodWe, Solax, Must, Growatt), generator-controller drivers
+                      (DeepSea, Datakom), sniffer, probe requests
 internal/protocol     CAN decoders and the CAN protocol registry
-internal/model        normalized Battery and Inverter state
+internal/model        normalized Battery, Inverter and Generator state
 internal/engine       per-device loop (CAN frames or polled Source): decode, stale detection, publish
 internal/publish      MQTT client, stdout and in-memory publishers
 internal/config       JSON config loading and validation
@@ -369,10 +498,10 @@ examples/             configs, systemd units, a real Pylontech capture
 
 ## Limitations
 
-- **Device kinds:** battery (CAN, RS485) and inverter (RS485 only). Generators are not implemented. Inverters over CAN are not implemented.
-- **Inverter:** SRNE is the only inverter protocol and has not run on a real inverter. Telemetry only, no settings.
+- **Device kinds:** battery (CAN, RS485), inverter and generator (RS485 only). Inverters and generators over CAN are not implemented.
+- **Inverter / generator:** 11 inverter and 2 generator-controller protocols, all from documents; none has run on a real device. Telemetry only, no settings, never a start / stop command.
 - **CAN:** classic CAN only (no CAN FD); 11-bit frame IDs for the current decoders; no transmit path in use, so polled CAN protocols (PACE's own CAN protocol) are not supported yet (`Bus.Send` exists for them).
 - **RS485:** read requests only, one device per port, no register writes. Modbus-style protocols differ in framing (Voltronic: word-count length; Luxpower: little-endian), so each has its own small client. Pylon-style protocols are ASCII frames with their own poller. Three battery protocols (growatt, se, pylon_f) are unsupported.
-- **MQTT:** the built-in client is publish-only, QoS 0, no TLS. Use a local broker, or swap in a full client behind the `Publisher` interface if TLS is needed.
+- **MQTT:** the built-in client is QoS 0 only (publish, and subscribe for the agent), no TLS. Use a local broker, or swap in a full client behind the `Publisher` interface if TLS is needed.
 - **Stale values are kept, not cleared.**
 - **Bit meanings** for alarm / protection / status words are decoded only where a document or a capture confirmed them; otherwise they are raw hex.

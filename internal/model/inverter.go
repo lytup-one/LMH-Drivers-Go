@@ -22,6 +22,10 @@ type Inverter struct {
 	BatteryCurrentA *float64 `json:"battery_current_a,omitempty"`
 	BatteryPowerW   *float64 `json:"battery_power_w,omitempty"` // computed: voltage * current
 	BatteryTempC    *float64 `json:"battery_temp_c,omitempty"`
+	BatterySOHPct   *float64 `json:"battery_soh_pct,omitempty"`
+	// Limits the battery's BMS asks the inverter to respect (only when a BMS is connected).
+	BMSChargeLimitA    *float64 `json:"bms_charge_limit_a,omitempty"`
+	BMSDischargeLimitA *float64 `json:"bms_discharge_limit_a,omitempty"`
 
 	// Charging.
 	ChargeState        string   `json:"charge_state,omitempty"`
@@ -31,7 +35,10 @@ type Inverter struct {
 
 	// PV inputs (only inputs that report anything).
 	PV       []PVInput `json:"pv,omitempty"`
-	PVPowerW *float64  `json:"pv_power_w,omitempty"` // computed: sum of the inputs
+	PVPowerW *float64  `json:"pv_power_w,omitempty"` // computed: sum of the inputs, unless PVTotalOnly
+	// PVTotalOnly: the driver sets PVPowerW from the inverter's own total (the
+	// inputs' power is not reported, or does not add up to the total).
+	PVTotalOnly bool `json:"-"`
 
 	// Mains (grid) input and inverter output.
 	GridVoltageV    *float64 `json:"grid_voltage_v,omitempty"`
@@ -40,7 +47,16 @@ type Inverter struct {
 	OutputVoltageV  *float64 `json:"output_voltage_v,omitempty"`
 	OutputCurrentA  *float64 `json:"output_current_a,omitempty"`
 	OutputFreqHz    *float64 `json:"output_frequency_hz,omitempty"`
-	BusVoltageV     *float64 `json:"bus_voltage_v,omitempty"` // internal DC bus
+	BusVoltageV     *float64 `json:"bus_voltage_v,omitempty"`  // internal DC bus
+	OutputPowerW    *float64 `json:"output_power_w,omitempty"` // active AC power at the grid port, signed as the protocol reports it
+
+	// Three-phase inverters: every phase of the grid port and of the backup (EPS) output.
+	GridPhases   []ACPhase `json:"grid_phases,omitempty"`
+	BackupPhases []ACPhase `json:"backup_phases,omitempty"`
+	// Positive while exporting to the grid, negative while importing.
+	GridPowerW       *float64 `json:"grid_power_w,omitempty"`
+	BackupLoadPowerW *float64 `json:"backup_load_power_w,omitempty"`
+	StatusFlags      []string `json:"status_flags,omitempty"` // named bits of the inverter's working-status word that are set
 
 	// Load.
 	LoadCurrentA   *float64 `json:"load_current_a,omitempty"`
@@ -66,6 +82,12 @@ type Inverter struct {
 	RunningDays *int   `json:"running_days,omitempty"`
 }
 
+// ACPhase is the voltage and current of one AC phase.
+type ACPhase struct {
+	VoltageV float64 `json:"voltage_v"`
+	CurrentA float64 `json:"current_a"`
+}
+
 // PVInput is one PV (MPPT) input.
 type PVInput struct {
 	VoltageV float64 `json:"voltage_v"`
@@ -85,12 +107,18 @@ type InverterEnergy struct {
 	InverterMinutes      *float64 `json:"inverter_minutes,omitempty"`
 	BypassMinutes        *float64 `json:"bypass_minutes,omitempty"`
 	InverterHours        *float64 `json:"inverter_hours,omitempty"`
+	GridImportKWh        *float64 `json:"grid_import_kwh,omitempty"`
+	GridExportKWh        *float64 `json:"grid_export_kwh,omitempty"`
+	BatteryChargeKWh     *float64 `json:"battery_charge_kwh,omitempty"`
+	BatteryDischargeKWh  *float64 `json:"battery_discharge_kwh,omitempty"`
 	BypassHours          *float64 `json:"bypass_hours,omitempty"`
 }
 
-// Ready reports whether the core values have been received, so a first publish
-// never contains a half-filled record.
-func (i *Inverter) Ready() bool { return i.BatteryVoltageV != nil && i.StateCode != nil }
+// Ready reports whether a poll has succeeded, so a first publish never contains
+// a half-filled record. Every driver sets the state on a successful poll (each
+// poll is all or nothing for its core registers); a battery is not required,
+// since grid-tie inverters have none.
+func (i *Inverter) Ready() bool { return i.StateCode != nil }
 
 // Finish fills in the derived values before publication.
 func (i *Inverter) Finish() {
@@ -98,8 +126,9 @@ func (i *Inverter) Finish() {
 	if i.BatteryVoltageV != nil && i.BatteryCurrentA != nil {
 		i.BatteryPowerW = F(math.Round(*i.BatteryVoltageV**i.BatteryCurrentA*10) / 10)
 	}
-	i.PVPowerW = nil
-	if len(i.PV) > 0 {
+	// The sum of the inputs; a driver whose inverter reports only a total (or
+	// voltage and current without power per input) sets PVPowerW itself.
+	if len(i.PV) > 0 && !i.PVTotalOnly {
 		var s float64
 		for _, p := range i.PV {
 			s += p.PowerW

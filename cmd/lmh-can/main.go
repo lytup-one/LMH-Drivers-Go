@@ -4,10 +4,11 @@
 //	lmh-can listen can1                               CAN: print the state as JSON lines (no config, no MQTT)
 //	lmh-can poll /dev/ttyACM1 -device battery -protocol pacemodbus    RS485: poll a device and print JSON (-device battery|inverter; add -once for a single read)
 //	lmh-can sniff /dev/ttyACM1 -baud 9600             RS485: record raw traffic (receive only) to capture a new protocol
-//	lmh-can probe /dev/ttyACM1 -device battery -style pylon    RS485: send read-only requests (battery styles: pylon, voltronic, luxpower; inverter: srne)
+//	lmh-can probe /dev/ttyACM1 -device battery -style pylon    RS485: send read-only requests (battery styles: pylon, voltronic, luxpower; inverter: srne, solis)
 //	lmh-can run -config /etc/lmh-can/config.json     run the daemon
 //	lmh-can replay -protocol pylontech -file x.log   decode a `candump -L` capture offline
 //	lmh-can protocols                                 list protocols and how well each is known
+//	lmh-can agent -host BROKER                        put the LMH on MQTT as lmh/<cpu_id>/status, answer lmh/<cpu_id>/cmd
 package main
 
 import (
@@ -58,6 +59,8 @@ func main() {
 		os.Exit(cmdReplay(os.Args[2:]))
 	case "protocols":
 		os.Exit(cmdProtocols())
+	case "agent":
+		os.Exit(cmdAgent(os.Args[2:]))
 	case "version":
 		fmt.Println(version)
 	default:
@@ -67,7 +70,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: lmh-can setup | listen [IFACE] | poll [PORT] | sniff [PORT] | probe [PORT] | run -config FILE [-stdout] | replay -protocol NAME [-file FILE] | protocols | version")
+	fmt.Fprintln(os.Stderr, "usage: lmh-can setup | listen [IFACE] | poll [PORT] | sniff [PORT] | probe [PORT] | run -config FILE [-stdout] | replay -protocol NAME [-file FILE] | protocols | agent [-host BROKER] | version")
 }
 
 func cmdProtocols() int {
@@ -89,6 +92,10 @@ func cmdProtocols() int {
 	}
 	fmt.Println("\nRS485 inverters (lmh-can poll / run, class \"inverter\"):")
 	for _, p := range rs485.AllInverters() {
+		fmt.Printf("  %-13s %-11s %s\n", p.Name, p.Level, p.Note)
+	}
+	fmt.Println("\nRS485 generator controllers (lmh-can poll / run, class \"generator\"):")
+	for _, p := range rs485.AllGenerators() {
 		fmt.Printf("  %-13s %-11s %s\n", p.Name, p.Level, p.Note)
 	}
 	return 0
